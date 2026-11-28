@@ -248,11 +248,25 @@ func NewPathController(initialPacketSize quiccongestion.ByteCount, path pathmode
 }
 
 // unused says whether the path, without demand since noDemandSince, has had
-// an admission opportunity of at least one packet time by now: the window
-// open for a packet, and the balance accrued over that time.
+// an admission opportunity of at least one packet time by now -- and at least
+// pathWriterJitter -- the window open for a packet, and the balance accrued
+// over that time.
 func (c *PathController) unused() bool {
-	return !c.noDemandSince.IsZero() && c.unusedTime >= c.serialTime(c.maxPacket)
+	return !c.noDemandSince.IsZero() && c.unusedTime >= max(c.serialTime(c.maxPacket), pathWriterJitter)
 }
+
+// pathWriterJitter is the shortest unused opportunity that counts on any path.
+// One packet time is the right unit on a slow path, but at hundreds of
+// megabits it is tens of microseconds -- shorter than the time a backlogged
+// writer's queue sits empty between two writes while goroutines hand off.
+// Measured beside two downloads at 300 Mbit/s (#261), those gaps were 20 to
+// 130 µs and came at nearly every ACK: the law marked 95 % of its round starts
+// application-limited with its window full, never counted the bandwidth
+// plateau, and stayed in startup pacing at 2.9 times the path while a light
+// request beside it waited 0.43 s instead of 0.09. Half a millisecond of open
+// window with nothing to send is still an unused opportunity on a fast path
+// (TestAnUnusedOpportunityIsMeasuredInPacketTimesOnAFastPath).
+const pathWriterJitter = 250 * time.Microsecond
 
 // accrue adds to unusedTime the part of [accruedAt, now] in which, with no
 // demand, an ordinary admission would have succeeded. The window and flight
