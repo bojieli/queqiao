@@ -798,6 +798,13 @@ func TestAutotuneFloorHoldsOnePathWindowAcrossIdle(t *testing.T) {
 	if got := s.RetentionBound(); got != 10*tuneChunk {
 		t.Fatalf("bound %d before any credit; want the floor %d above the startup %d", got, 10*tuneChunk, startup)
 	}
+	// Fix what the elapsed rounds are judged by before the clock jumps. A
+	// producer caught between waitForRoom and the source read returning,
+	// with nothing yet READY, is waiting on its application, and the idle
+	// hold keeps the bound through those rounds (#293). Once it has filled
+	// the bound and waits on it, nothing in this test wakes it: there is no
+	// lane, and no completion.
+	waitProducerOnBound(t, s)
 	// A long idle replays empty rounds; the bound decays only to the floor.
 	clock.advance(100 * tuneRound)
 	if got := s.RetentionBound(); got != 10*tuneChunk {
