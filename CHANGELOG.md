@@ -10,6 +10,14 @@ also where every change merged since the newest release below is described. An
 entry written here conflicts with every other branch that wrote one; add a file
 to `changelog.d/` instead, as [`CONTRIBUTING.md`](CONTRIBUTING.md) describes.
 
+## v0.16.0 - 2026-12-11
+
+### Fixed
+
+- Reduce macOS client CPU use during routing socket traffic by sharing one
+  socket across providers and skipping irrelevant route notifications before
+  looking up the physical interface.
+
 ## v0.15.2 - 2026-11-28
 
 ### Fixed
