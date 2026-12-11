@@ -1,9 +1,13 @@
 package pep
 
 import (
-	"golang.org/x/net/route"
+	"context"
+	"os"
 	"syscall"
 	"testing"
+	"time"
+
+	"golang.org/x/net/route"
 )
 
 func TestUplinkGatewayIgnoresOtherAddressFamily(t *testing.T) {
@@ -47,5 +51,112 @@ func TestUplinkAddressIgnoresOtherFamily(t *testing.T) {
 	}
 	if uplinkAddressChanged(m, "2001:db8::2") {
 		t.Fatal("IPv4 address churn reset an IPv6 pool")
+	}
+}
+
+func TestUplinkRouteMessage(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		typ  int
+		dst  [4]byte
+		want bool
+	}{
+		{"miss", syscall.RTM_MISS, [4]byte{}, false},
+		{"lookup", syscall.RTM_GET, [4]byte{}, false},
+		{"host route", syscall.RTM_ADD, [4]byte{10, 0, 0, 1}, false},
+		{"new default", syscall.RTM_ADD, [4]byte{}, true},
+		{"changed default", syscall.RTM_CHANGE, [4]byte{}, true},
+		{"removed default", syscall.RTM_DELETE, [4]byte{}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			msg := route.RouteMessage{Version: syscall.RTM_VERSION, Type: tt.typ, Addrs: make([]route.Addr, syscall.RTAX_MAX)}
+			msg.Addrs[syscall.RTAX_DST] = &route.Inet4Addr{IP: tt.dst}
+			msg.Addrs[syscall.RTAX_GATEWAY] = &route.Inet4Addr{IP: [4]byte{10, 0, 0, 254}}
+			p, err := msg.Marshal()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := uplinkRouteMessage(p) != nil; got != tt.want {
+				t.Fatalf("dispatched=%t, want %t", got, tt.want)
+			}
+			if tt.typ == syscall.RTM_MISS && testing.AllocsPerRun(100, func() { uplinkRouteMessage(p) }) != 0 {
+				t.Fatal("route misses allocated")
+			}
+		})
+	}
+}
+
+func TestUplinkRouteMonitorSharesSocketUntilLastCancel(t *testing.T) {
+	var monitor uplinkRouteMonitor
+	subscribe := func() context.CancelFunc {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		if !monitor.subscribe(ctx, make(chan struct{}, 1), func(route.Message) {}) {
+			t.Fatal("failed to open routing socket")
+		}
+		return cancel
+	}
+	snapshot := func() (*os.File, int) {
+		monitor.Lock()
+		defer monitor.Unlock()
+		return monitor.file, len(monitor.listeners)
+	}
+	wait := func(want *os.File, n int) {
+		t.Helper()
+		end := time.Now().Add(3 * time.Second)
+		for time.Now().Before(end) {
+			if file, count := snapshot(); file == want && count == n {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+		t.Fatalf("monitor did not reach %d listeners on expected socket", n)
+	}
+	first := subscribe()
+	file, _ := snapshot()
+	second := subscribe()
+	wait(file, 2)
+	first()
+	wait(file, 1)
+	second()
+	wait(nil, 0)
+	third := subscribe()
+	reopened, _ := snapshot()
+	if reopened == nil || reopened == file {
+		t.Fatal("did not reopen socket after last subscriber left")
+	}
+	third()
+	wait(nil, 0)
+}
+
+func TestUplinkNotificationsUsePolledInterface(t *testing.T) {
+	flags := make(uplinkInterfaceFlags)
+	path := &uplinkObservation{address: "10.0.0.1", index: 4}
+	info := &route.InterfaceMessage{Index: 4, Flags: syscall.IFF_UP}
+	if !flags.changed(info, path, true) || flags.changed(info, path, true) {
+		t.Fatal("expected one notification for repeated interface flags")
+	}
+	info.Flags = 0
+	if !flags.changed(info, path, true) {
+		t.Fatal("missed link down")
+	}
+	addr := &route.InterfaceAddrMessage{Index: 5, Addrs: make([]route.Addr, syscall.RTAX_MAX)}
+	addr.Addrs[syscall.RTAX_IFA] = &route.Inet4Addr{}
+	if flags.changed(addr, path, true) {
+		t.Fatal("another interface reset the uplink")
+	}
+	path.index = 5
+	if !flags.changed(addr, path, true) {
+		t.Fatal("missed address change on newly polled interface")
+	}
+	msg := &route.RouteMessage{Index: 5, Addrs: make([]route.Addr, syscall.RTAX_MAX)}
+	msg.Addrs[syscall.RTAX_DST] = &route.Inet4Addr{}
+	msg.Addrs[syscall.RTAX_GATEWAY] = &route.Inet4Addr{IP: [4]byte{10, 0, 0, 254}}
+	if flags.changed(msg, path, true) || !flags.changed(msg, path, false) {
+		t.Fatal("unexpected unscoped default route handling")
+	}
+	msg.Flags = syscall.RTF_IFSCOPE
+	if !flags.changed(msg, path, true) {
+		t.Fatal("missed scoped default route change")
 	}
 }

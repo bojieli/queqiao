@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/bojieli/queqiao/internal/netbind"
@@ -61,35 +62,40 @@ func (c *Client) currentUplink() string {
 // interruption is equal, but every connection and path measurement still
 // belongs to the network which disappeared.
 func (c *Client) currentUplinkState() (address string, unavailable bool) {
+	address, _, unavailable = c.uplinkBinding()
+	return address, unavailable
+}
+
+func (c *Client) uplinkBinding() (address, interfaceName string, unavailable bool) {
 	if c.cfg.LocalAddress != "" {
 		result, err := netbind.ResolveWithInterface(c.cfg.LocalAddress)
 		if err != nil {
 			// A literal address is immutable, while if:NAME and auto are resolved
 			// from live interface state. Failure of the latter is positive
 			// evidence that the bound uplink is currently unavailable.
-			return "", netbind.IsDynamic(c.cfg.LocalAddress)
+			return "", "", netbind.IsDynamic(c.cfg.LocalAddress)
 		}
-		return result.Addr.String(), false
+		return result.Addr.String(), result.InterfaceName, false
 	}
 	conn, err := (&net.Dialer{Control: c.cfg.SocketControl}).Dial("udp", c.cfg.RemoteAddr)
 	if err != nil {
 		// An unbound probe can fail for reasons unrelated to the local link
 		// (resolution, endpoint syntax, or policy), so it remains inconclusive.
-		return "", false
+		return "", "", false
 	}
 	defer conn.Close()
-	return addressHost(conn.LocalAddr()), false
+	return addressHost(conn.LocalAddr()), "", false
 }
 
 // uplinkInterface identifies the physical owner of the source address, never
 // an unrelated default TUN route.
-func (c *Client) uplinkInterface() *net.Interface {
-	address, _ := c.currentUplinkState()
-	if c.cfg.LocalAddress != "" {
-		if result, err := netbind.ResolveWithInterface(c.cfg.LocalAddress); err == nil && result.InterfaceName != "" {
-			iface, _ := net.InterfaceByName(result.InterfaceName)
-			return iface
-		}
+func uplinkInterface(address, interfaceName string) *net.Interface {
+	if address == "" {
+		return nil
+	}
+	if interfaceName != "" {
+		iface, _ := net.InterfaceByName(interfaceName)
+		return iface
 	}
 	interfaces, _ := net.Interfaces()
 	for _, iface := range interfaces {
@@ -107,15 +113,20 @@ func (c *Client) uplinkInterface() *net.Interface {
 	return nil
 }
 
-func (c *Client) currentUplinkIdentity() (string, bool) {
-	address, unavailable := c.currentUplinkState()
-	if address == "" {
-		return "", unavailable
+type uplinkObservation struct {
+	identity, address string
+	index             int
+	unavailable       bool
+}
+
+func (c *Client) observeUplink() uplinkObservation {
+	address, interfaceName, unavailable := c.uplinkBinding()
+	obs := uplinkObservation{identity: address, address: address, unavailable: unavailable}
+	if iface := uplinkInterface(address, interfaceName); iface != nil {
+		obs.index = iface.Index
+		obs.identity = fmt.Sprintf("%s|%s|%d|%s", address, iface.Name, iface.Index, uplinkGateway(iface.Index, address))
 	}
-	if iface := c.uplinkInterface(); iface != nil {
-		return fmt.Sprintf("%s|%s|%d|%s", address, iface.Name, iface.Index, uplinkGateway(iface.Index, address)), false
-	}
-	return address, false
+	return obs
 }
 
 type uplinkWatchState struct {
@@ -182,9 +193,11 @@ func (s *uplinkWatchState) observe(current string, unavailable bool) (from strin
 }
 
 // watchUplink notices the machine changing how it reaches the server.
-func (c *Client) watchUplink(ctx context.Context, known string) {
-	state := uplinkWatchState{known: known}
-	events := c.uplinkEvents(ctx)
+func (c *Client) watchUplink(ctx context.Context, initial uplinkObservation) {
+	state := uplinkWatchState{known: initial.identity}
+	var physical atomic.Pointer[uplinkObservation]
+	physical.Store(&initial)
+	events := c.uplinkEvents(ctx, &physical)
 	pathEvent := false
 	ticker := time.NewTicker(uplinkPollInterval)
 	defer ticker.Stop()
@@ -198,7 +211,13 @@ func (c *Client) watchUplink(ctx context.Context, known string) {
 		case <-ticker.C:
 		}
 		resumed := c.checkSystemResume()
-		current, unavailable := c.currentUplinkIdentity()
+		obs := c.observeUplink()
+		// Keep the last physical interface through a transient loss so a
+		// delete/add on that interface still invalidates a same-address path.
+		if obs.index != 0 {
+			physical.Store(&obs)
+		}
+		current, unavailable := obs.identity, obs.unavailable
 		if pathEvent {
 			state.interrupted = true
 			pathEvent = false
