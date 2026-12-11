@@ -2,11 +2,14 @@ package pep
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"os"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/net/route"
@@ -79,62 +82,138 @@ func uplinkGateway(index int, source string) string {
 	return strings.Join(gateways, ",")
 }
 
-// Listen only to the physical uplink. TUN route and address churn must not
-// invalidate the connection which keeps that TUN alive.
-func (c *Client) uplinkEvents(ctx context.Context) <-chan struct{} {
-	fd, err := syscall.Socket(syscall.AF_ROUTE, syscall.SOCK_RAW, 0)
-	if err != nil {
+// AF_ROUTE preserves message boundaries. Each receive starts with the routing
+// message length, version and type. Reject lookups before ParseRIB allocates.
+func uplinkRouteMessage(packet []byte) route.Message {
+	if len(packet) < 4 {
 		return nil
 	}
-	if err = syscall.SetNonblock(fd, true); err != nil {
-		_ = syscall.Close(fd) // Best-effort cleanup after initialization failed.
+	switch packet[3] {
+	case syscall.RTM_ADD, syscall.RTM_DELETE, syscall.RTM_CHANGE,
+		syscall.RTM_IFINFO, syscall.RTM_IFINFO2, syscall.RTM_NEWADDR, syscall.RTM_DELADDR:
+	default:
 		return nil
 	}
-	file := os.NewFile(uintptr(fd), "queqiao-uplink-events")
-	events := make(chan struct{}, 1)
-	go func() {
-		defer file.Close()
-		stop := context.AfterFunc(ctx, func() { _ = file.Close() })
-		defer stop()
-		buffer := make([]byte, 64*1024)
-		previous := c.uplinkInterface()
-		flags := make(map[int]int)
-		for {
-			n, err := file.Read(buffer)
-			if err != nil {
-				return
-			}
-			messages, err := route.ParseRIB(route.RIBTypeRoute, buffer[:n])
-			if err != nil {
-				continue
-			}
-			current := c.uplinkInterface()
-			source, _ := c.currentUplinkState()
-			matches := func(index int) bool {
-				return current != nil && current.Index == index || previous != nil && previous.Index == index
-			}
-			for _, message := range messages {
-				relevant := false
-				switch m := message.(type) {
-				case *route.InterfaceMessage:
-					if matches(m.Index) {
-						old, known := flags[m.Index]
-						relevant = !known || old != m.Flags
-						flags[m.Index] = m.Flags
-					}
-				case *route.InterfaceAddrMessage:
-					relevant = matches(m.Index) && uplinkAddressChanged(m, source)
-				case *route.RouteMessage:
-					relevant = matches(m.Index) && (m.Type == syscall.RTM_ADD || m.Type == syscall.RTM_DELETE || m.Type == syscall.RTM_CHANGE) && defaultRouteGateway(m, source) != "" && (c.cfg.LocalAddress == "" || m.Flags&syscall.RTF_IFSCOPE != 0)
-				}
-				if relevant {
-					notifyActivity(events)
-				}
-			}
-			if current != nil {
-				previous = current
-			}
+	messages, err := route.ParseRIB(route.RIBTypeRoute, packet)
+	if err != nil || len(messages) != 1 {
+		return nil
+	}
+	m := messages[0]
+	// Host and neighbor route churn cannot change the default gateway.
+	if r, ok := m.(*route.RouteMessage); ok && defaultRouteGateway(r, "") == "" {
+		return nil
+	}
+	return m
+}
+
+// All clients receive the same kernel notifications. One socket per process
+// avoids multiplying kernel deliveries and reader wakeups by provider count.
+type uplinkRouteMonitor struct {
+	sync.Mutex
+	file      *os.File
+	listeners map[chan struct{}]func(route.Message)
+}
+
+var darwinUplinkMonitor uplinkRouteMonitor
+
+func (monitor *uplinkRouteMonitor) subscribe(ctx context.Context, events chan struct{}, listener func(route.Message)) bool {
+	monitor.Lock()
+	defer monitor.Unlock()
+	if monitor.file == nil {
+		fd, err := syscall.Socket(syscall.AF_ROUTE, syscall.SOCK_RAW, 0)
+		if err != nil {
+			return false
 		}
-	}()
+		syscall.CloseOnExec(fd)
+		if err := syscall.SetNonblock(fd, true); err != nil {
+			_ = syscall.Close(fd)
+			return false
+		}
+		monitor.file = os.NewFile(uintptr(fd), "queqiao-uplink-events")
+		monitor.listeners = make(map[chan struct{}]func(route.Message))
+		go monitor.read(monitor.file)
+	}
+	monitor.listeners[events] = listener
+	context.AfterFunc(ctx, func() {
+		monitor.Lock()
+		defer monitor.Unlock()
+		delete(monitor.listeners, events)
+		if len(monitor.listeners) == 0 && monitor.file != nil {
+			_ = monitor.file.Close()
+			monitor.file = nil
+		}
+	})
+	return true
+}
+
+func (monitor *uplinkRouteMonitor) read(file *os.File) {
+	buffer := make([]byte, 64*1024)
+	for {
+		n, err := file.Read(buffer)
+		if errors.Is(err, syscall.ENOBUFS) {
+			// The periodic poll reconciles any notifications the kernel dropped.
+			continue
+		}
+		if err != nil {
+			monitor.Lock()
+			if monitor.file == file {
+				_ = file.Close()
+				monitor.file = nil
+				monitor.listeners = nil // existing clients still poll
+			}
+			monitor.Unlock()
+			return
+		}
+		m := uplinkRouteMessage(buffer[:n])
+		if m == nil {
+			continue
+		}
+		monitor.Lock()
+		if monitor.file != file {
+			monitor.Unlock()
+			return
+		}
+		// Listeners only inspect a published snapshot and signal a buffered
+		// channel. No provider performs I/O while the monitor lock is held.
+		for _, listener := range monitor.listeners {
+			listener(m)
+		}
+		monitor.Unlock()
+	}
+}
+
+// Only the physical interface can invalidate a client's live connections.
+func (flags uplinkInterfaceFlags) changed(message route.Message, path *uplinkObservation, bound bool) bool {
+	if path.index == 0 {
+		return false
+	}
+	switch m := message.(type) {
+	case *route.InterfaceMessage:
+		if m.Index == path.index {
+			old, known := flags[m.Index]
+			flags[m.Index] = m.Flags
+			return !known || old != m.Flags
+		}
+	case *route.InterfaceAddrMessage:
+		return m.Index == path.index && uplinkAddressChanged(m, path.address)
+	case *route.RouteMessage:
+		return m.Index == path.index && (!bound || m.Flags&syscall.RTF_IFSCOPE != 0) && defaultRouteGateway(m, path.address) != ""
+	}
+	return false
+}
+
+type uplinkInterfaceFlags map[int]int
+
+func (c *Client) uplinkEvents(ctx context.Context, physical *atomic.Pointer[uplinkObservation]) <-chan struct{} {
+	events := make(chan struct{}, 1)
+	flags := make(uplinkInterfaceFlags)
+	bound := c.cfg.LocalAddress != ""
+	if !darwinUplinkMonitor.subscribe(ctx, events, func(m route.Message) {
+		if flags.changed(m, physical.Load(), bound) {
+			notifyActivity(events)
+		}
+	}) {
+		return nil
+	}
 	return events
 }

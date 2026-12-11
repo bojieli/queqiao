@@ -1017,15 +1017,15 @@ func (c *Client) ServeListener(ctx context.Context, listener net.Listener) error
 	// usually become the traffic which discovered the path after all. Capture
 	// the route first so the watcher can still detect a change which happens
 	// during this measurement.
-	uplink, _ := c.currentUplinkIdentity()
+	uplink := c.observeUplink()
 	c.awaitPrewarm(ctx)
 	// A route can change during a long lossy handshake. Reconcile once before
 	// publishing readiness; otherwise the listener accepts flows for up to one
 	// polling interval using the pool and path model the prewarm just measured
 	// on an uplink which is already gone.
-	if current, _ := c.currentUplinkIdentity(); current != "" {
-		if uplink != "" && current != uplink {
-			c.cfg.Logger.Info("uplink changed during path prewarm", "from", uplink, "to", current)
+	if current := c.observeUplink(); current.identity != "" {
+		if uplink.identity != "" && current.identity != uplink.identity {
+			c.cfg.Logger.Info("uplink changed during path prewarm", "from", uplink.identity, "to", current.identity)
 			c.onUplinkChanged(ctx)
 		}
 		uplink = current
