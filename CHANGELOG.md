@@ -18,6 +18,11 @@ to `changelog.d/` instead, as [`CONTRIBUTING.md`](CONTRIBUTING.md) describes.
   socket across providers and skipping irrelevant route notifications before
   looking up the physical interface.
 
+### Security
+
+- Build with Go 1.26.12 and golang.org/x/net v0.64.0 to address
+  GO-2026-7049, GO-2026-7051, and GO-2026-7052.
+
 ## v0.15.2 - 2026-11-28
 
 ### Fixed

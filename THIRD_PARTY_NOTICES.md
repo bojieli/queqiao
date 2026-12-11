@@ -10,9 +10,9 @@ following Go modules:
 | `github.com/klauspost/compress` | v1.20.2 | BSD-3-Clause |
 | `github.com/refraction-networking/utls` | v1.8.2 | BSD-3-Clause |
 | `github.com/skip2/go-qrcode` | v0.0.0-20200617195104-da1b6568686e | MIT |
-| `golang.org/x/crypto` | v0.57.0 | BSD-3-Clause |
-| `golang.org/x/net` | v0.60.0 | BSD-3-Clause |
-| `golang.org/x/sys` | v0.48.0 | BSD-3-Clause |
+| `golang.org/x/crypto` | v0.60.0 | BSD-3-Clause |
+| `golang.org/x/net` | v0.64.0 | BSD-3-Clause |
+| `golang.org/x/sys` | v0.50.0 | BSD-3-Clause |
 
 The QUIC dependency is a fork of `github.com/apernet/quic-go` at
 `184d081eef3e9edd5cb7c0ddf2460c91f2e6adb1`. The pinned fork retains its
